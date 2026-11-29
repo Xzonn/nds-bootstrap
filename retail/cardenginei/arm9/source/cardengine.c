@@ -384,6 +384,7 @@ static inline void waitForArm7(void) {
 		sleepMs(1);
 		if (sharedAddr[5] == 0x474E4950) { // 'PING'
 			sharedAddr[5] = 0;
+			if (romFile->fatTableSettings & fatVirtual) swiDelay(128);
 			IPC_SendSync(0x4);
 		}
 		#endif

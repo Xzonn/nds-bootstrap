@@ -969,6 +969,22 @@ static u32 findCluster(aFile* file, u32 startOffset)
 
 #ifndef B4DS
 #ifndef _NO_SDMMC
+#ifdef NP3D_VIRTUAL_FAT
+u32 fileReadSectors(aFile* file, u32 offset, u32* count)
+{
+	if (!(file->fatTableSettings & fatCached) || !*count) return 0;
+	u32 index = offset >> discBytePerClusShift[0];
+	u32 cluster = getCachedCluster(file, index);
+	if (cluster < CLUSTER_FIRST || cluster >= CLUSTER_EOF) return 0;
+	u32 sector = (offset & (discBytePerClus[0] - 1)) / BYTES_PER_SECTOR;
+	u32 available = discSecPerClus[0] - sector;
+	u32 next = cluster;
+	while (available < *count && getCachedCluster(file, ++index) == ++next)
+		available += discSecPerClus[0];
+	if (*count > available) *count = available;
+	return FAT_ClustToSect(cluster, false) + sector;
+}
+#endif
 static readContext context;
 
 /*-----------------------------------------------------------------
@@ -1303,11 +1319,24 @@ void resetPrevSect(aFile* file)
 /*-----------------------------------------------------------------
 fileRead(buffer, cluster, startOffset, length)
 -----------------------------------------------------------------*/
+static u32 fileReadImpl(char* buffer, aFile* file, u32 startOffset, u32 length);
 u32 fileRead (char* buffer, aFile* file, u32 startOffset, u32 length)
 {
 #ifdef NP3D_VIRTUAL_FAT
 	if (file->fatTableSettings & fatVirtual) return np3dFileRead(buffer, file, startOffset, length);
 #endif
+#ifdef NP3D_ASYNC_IO
+	np3dPauseFileIO();
+#endif
+	u32 received = fileReadImpl(buffer, file, startOffset, length);
+#ifdef NP3D_ASYNC_IO
+	np3dResumeFileIO();
+#endif
+	return received;
+}
+
+static u32 fileReadImpl(char* buffer, aFile* file, u32 startOffset, u32 length)
+{
 	#ifdef DEBUG
 	nocashMessage("fileRead");
     dbg_hexa(buffer);
@@ -1607,7 +1636,20 @@ u32 fileRead (char* buffer, aFile* file, u32 startOffset, u32 length)
 /*-----------------------------------------------------------------
 fileWrite(buffer, cluster, startOffset, length)
 -----------------------------------------------------------------*/
+static u32 fileWriteImpl(const char* buffer, aFile* file, u32 startOffset, u32 length);
 u32 fileWrite (const char* buffer, aFile* file, u32 startOffset, u32 length)
+{
+#ifdef NP3D_ASYNC_IO
+	np3dPauseFileIO();
+#endif
+	u32 written = fileWriteImpl(buffer, file, startOffset, length);
+#ifdef NP3D_ASYNC_IO
+	np3dResumeFileIO();
+#endif
+	return written;
+}
+
+static u32 fileWriteImpl(const char* buffer, aFile* file, u32 startOffset, u32 length)
 {
 	if (!length || file->firstCluster < 2 || file->firstCluster >= CLUSTER_EOF) return 0;
 	#ifdef TWOCARD
@@ -1657,6 +1699,9 @@ u32 fileWrite (const char* buffer, aFile* file, u32 startOffset, u32 length)
 static void reserveVirtualState(aFile* file)
 {
 	if (file->fatTableCache) return;
+#ifndef B4DS
+	np3dBuildFatTables();
+#endif
 	if ((u32)lastClusterCacheUsed > clusterCache + clusterCacheSize - sizeof(Np3dFatState)) {
 #if NP3D_LAUNCH_TRACE
 		extern u32 np3dTraceCluster;
@@ -1759,6 +1804,7 @@ void buildFatTableCacheCompressed (aFile * file)
 #endif
 	if (file->fatTableSettings & fatCached) return;
 
+	file->fatTableCacheSize = 0;
     #ifdef DEBUG
 	nocashMessage("buildFatTableCacheCompressed");
     #endif
@@ -1772,7 +1818,7 @@ void buildFatTableCacheCompressed (aFile * file)
 
 	// Follow cluster list until desired one is found
 	while (file->currentCluster != CLUSTER_EOF && file->firstCluster != CLUSTER_FREE
-		&& (u32)lastClusterCacheUsed<clusterCache+clusterCacheSize)
+		&& (u32)lastClusterCacheUsed+8<=clusterCache+clusterCacheSize)
 	{
 		u32 clusterNext = file->currentCluster;
 		int clusterCount = 1; // Adjacent cluster count

@@ -42,7 +42,7 @@ typedef bool (* FN_MEDIUM_STARTUP)(void) ;
 typedef bool (* FN_MEDIUM_ISINSERTED)(void) ;
 typedef bool (* FN_MEDIUM_READSECTOR)(sec_t sector, void* buffer, u32 startOffset, u32 endOffset);
 typedef bool (* FN_MEDIUM_READSECTORS)(sec_t sector, sec_t numSectors, void* buffer) ;
-typedef bool (* FN_MEDIUM_READSECTORS_NONBLOCKING)(sec_t sector, sec_t numSectors, void* buffer) ;
+typedef int (* FN_MEDIUM_READSECTORS_NONBLOCKING)(sec_t sector, sec_t numSectors, void* buffer) ;
 typedef bool (* FN_MEDIUM_CHECK_COMMAND)(int cmd) ;
 typedef bool (* FN_MEDIUM_WRITESECTORS)(sec_t sector, sec_t numSectors, const void* buffer) ;
 typedef bool (* FN_MEDIUM_CLEARSTATUS)(void) ;

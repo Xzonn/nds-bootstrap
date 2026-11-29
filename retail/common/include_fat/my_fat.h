@@ -77,6 +77,7 @@ void getBootFileCluster(aFile* file, const char* bootName);
 void getFileFromCluster(aFile* file, u32 cluster);
 #endif
 void resetPrevSect(aFile* file);
+u32 fileReadSectors(aFile* file, u32 offset, u32* count);
 #ifndef B4DS
 u32 fileRead(char* buffer, aFile* file, u32 startOffset, u32 length);
 bool fileReadNonBLocking(char* buffer, aFile* file, u32 startOffset, u32 length);

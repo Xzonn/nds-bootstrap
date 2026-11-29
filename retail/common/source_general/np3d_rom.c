@@ -57,11 +57,53 @@ static const Np3dExtent* extentAt(Np3dRom* rom, uint32_t number)
     return item;
 }
 
+#ifndef B4DS
+bool np3dRomFind(Np3dRom* rom, uint32_t offset, Np3dLookup* lookup, Np3dExtent* result)
+{
+    if (offset >= rom->launch.romSize) return false;
+    if (!lookup->active) {
+        if (rom->cached && rom->last >= rom->first && rom->last - rom->first < rom->cached) {
+            const Np3dExtent* item = &rom->entries[rom->last - rom->first];
+            if (offset == item->start + item->length && rom->last + 1 < rom->count) ++rom->last;
+            if (rom->last - rom->first < rom->cached) {
+                item = &rom->entries[rom->last - rom->first];
+                if (offset >= item->start && offset - item->start < item->length) {
+                    if (item->start > rom->launch.romSize || item->length > rom->launch.romSize - item->start) return false;
+                    *result = *item;
+                    return true;
+                }
+            }
+        }
+        uint32_t first = 0, end = rom->indexCount;
+        while (first < end) {
+            uint32_t middle = first + (end - first) / 2;
+            if (rom->starts[middle] <= offset) first = middle + 1;
+            else end = middle;
+        }
+        if (!first) return false;
+        lookup->first = (first - 1) * rom->stride;
+        lookup->end = lookup->first + rom->stride;
+        if (lookup->end > rom->count) lookup->end = rom->count;
+        lookup->active = true;
+    }
+    while (lookup->first < lookup->end) {
+        uint32_t middle = lookup->first + (lookup->end - lookup->first) / 2;
+        const Np3dExtent* item = extentAt(rom, middle);
+        if (!item) return false;
+        if (offset < item->start) lookup->end = middle;
+        else if (offset - item->start >= item->length) lookup->first = middle + 1;
+        else { *result = *item; rom->last = middle; lookup->active = false; return true; }
+    }
+    return false;
+}
+#endif
+
 bool np3dRomRead(Np3dRom* rom, uint32_t offset, void* output, uint32_t length)
 {
     if (offset > rom->launch.romSize || length > rom->launch.romSize - offset) return false;
     uint8_t* destination = output;
     while (length) {
+#ifdef B4DS
         const Np3dExtent* found = extentAt(rom, rom->last);
         if (!found) return false;
         if (offset == found->start + found->length && rom->last + 1 < rom->count) {
@@ -90,6 +132,11 @@ bool np3dRomRead(Np3dRom* rom, uint32_t offset, void* output, uint32_t length)
         }
         if (!found) return false;
         Np3dExtent item = *found;
+#else
+        Np3dExtent item;
+        Np3dLookup lookup = {0};
+        if (!np3dRomFind(rom, offset, &lookup, &item)) return false;
+#endif
         uint32_t take = item.length - (offset - item.start);
         if (take > length) take = length;
         if (item.kind == 2) {

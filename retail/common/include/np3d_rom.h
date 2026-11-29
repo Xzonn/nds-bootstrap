@@ -50,11 +50,19 @@ typedef struct {
     uint8_t* output;
 } Np3dRead;
 
+typedef struct {
+    uint32_t first, end;
+    bool active;
+} Np3dLookup;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 bool np3dRomInit(Np3dRom* rom, const Np3dLaunch* launch, Np3dReadSource read, void* context);
 bool np3dRomRead(Np3dRom* rom, uint32_t offset, void* output, uint32_t length);
+#ifndef B4DS
+bool np3dRomFind(Np3dRom* rom, uint32_t offset, Np3dLookup* lookup, Np3dExtent* result);
+#endif
 bool np3dRomReadStep(Np3dRom* rom, Np3dRead* request);
 #ifdef __cplusplus
 }

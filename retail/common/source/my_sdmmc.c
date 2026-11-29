@@ -46,6 +46,8 @@ int sdmmc_get_ndma_slot(void) {
 }
 #endif
 
+static bool asyncCpuRead;
+
 void sdmmc_set_ndma_slot(int slot) {
 	if (ndmaSlotLocked) return;
 	ndmaSlot = slot;
@@ -635,11 +637,31 @@ int my_sdmmc_sdcard_readsectors(u32 sector_no, u32 numsectors, u8 *out)
 
 bool my_sdmmc_sdcard_check_command(int cmd)
 {
+	if (asyncCpuRead) {
+		u16 status1 = sdmmc_read16(REG_SDSTATUS1);
+		if (handleSD.size && (sdmmc_read16(REG_SDDATACTL32) & 0x100)) {
+			sdmmc_mask16(REG_SDSTATUS1, TMIO_STAT1_RXRDY, 0);
+			u32* output = (u32*)handleSD.rData;
+			for (u32 i = 0; i < 128; ++i) *output++ = sdmmc_read32(REG_SDFIFO32);
+			handleSD.rData = (u8*)output;
+			handleSD.size -= 512;
+			sdmmc_mask16(REG_SDDATACTL32, 0x800, 0);
+		}
+		if (status1 & TMIO_MASK_GW) handleSD.error |= 4;
+		else if (handleSD.size || (status1 & TMIO_STAT1_CMD_BUSY)
+			|| (sdmmc_read16(REG_SDSTATUS0) & (TMIO_STAT0_CMDRESPEND | TMIO_STAT0_DATAEND))
+				!= (TMIO_STAT0_CMDRESPEND | TMIO_STAT0_DATAEND)) return false;
+		sdmmc_write16(REG_SDSTATUS0, 0);
+		sdmmc_write16(REG_SDSTATUS1, 0);
+		asyncCpuRead = false;
+		return true;
+	}
     return sdmmc_check_command_ndma(&handleSD,cmd);
 }
 
 int my_sdmmc_sdcard_readsectors_nonblocking(u32 sector_no, u32 numsectors, u8 *out)
 {
+	if (((u32)out & 3) || !numsectors || (sdmmc_read16(REG_SDSTATUS1) & TMIO_STAT1_CMD_BUSY)) return -1;
 	if(handleSD.isSDHC == 0) sector_no <<= 9;
 	set_target(&handleSD);
 	sdmmc_write16(REG_SDSTOP,0x100);
@@ -652,9 +674,17 @@ int my_sdmmc_sdcard_readsectors_nonblocking(u32 sector_no, u32 numsectors, u8 *o
 	handleSD.size = numsectors << 9;
     handleSD.startOffset = 0;
     handleSD.endOffset = 0;
-	if (((u32)out % 4) != 0 || ndmaSlot < 0 || ndmaSlot > 3) {
-        // ndmaSlot needs to be valid
-        return -1;
+	asyncCpuRead = ndmaSlot < 0 || ndmaSlot > 3;
+	if (asyncCpuRead) {
+		handleSD.error = 0;
+		sdmmc_write16(REG_SDIRMASK0, 0);
+		sdmmc_write16(REG_SDIRMASK1, 0);
+		sdmmc_write16(REG_SDSTATUS0, 0);
+		sdmmc_write16(REG_SDSTATUS1, 0);
+		sdmmc_mask16(REG_SDDATACTL32, 0x1800, 0x400);
+		sdmmc_write16(REG_SDCMDARG0, sector_no & 0xffff);
+		sdmmc_write16(REG_SDCMDARG1, sector_no >> 16);
+		sdmmc_write16(REG_SDCMD, 0x3C12);
 	} else {
         //nocashMessage("my_sdmmc_sdcard_readsectors");
         sdmmc_send_command_nonblocking_ndma(&handleSD,0x33C12,sector_no);

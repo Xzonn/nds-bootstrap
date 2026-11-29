@@ -1454,8 +1454,12 @@ static bool start_cardRead_arm9(void) {
 	#ifdef DEBUG
 	nocashMessage("fileRead romFile");
 	#endif
-	if ((dst % 4) == 0) {
+	if ((dst % 4) == 0 || (romFile->fatTableSettings & fatVirtual)) {
 		aFile* file = useApFixOverlays ? apFixOverlaysFile : romFile;
+		if (romFile->fatTableSettings & fatVirtual) {
+			u32 code;
+			np3dOriginalCardCode(romFile, &code);
+		}
 		bool complete = (romFile->fatTableSettings & fatVirtual)
 			? np3dFileReadNonBlocking((char*)dst, file, src, len)
 			: fileReadNonBLocking((char*)dst, file, src, len);
@@ -1489,16 +1493,16 @@ static bool start_cardRead_arm9(void) {
 
 static bool resume_cardRead_arm9(void) {
 	const bool isDma = (sharedAddr[3] == (vu32)0x025FFB09 || sharedAddr[3] == (vu32)0x025FFB0A);
-    if(resumeFileRead())
-    {
-        readOngoing = false;
-        cardReadLED(false, isDma);    // After loading is done, turn off LED for card read indicator
-        return true;    
-    } 
-    else
-    {
-        return false;    
-    }
+	if((romFile->fatTableSettings & fatVirtual) ? np3dResumeFileRead() : resumeFileRead())
+	{
+		readOngoing = false;
+		cardReadLED(false, isDma);    // After loading is done, turn off LED for card read indicator
+		return true;
+	}
+	else
+	{
+		return false;
+	}
 }
 
 #ifndef TWLSDK
@@ -1664,7 +1668,7 @@ static inline void sdmmcHandler(void) { // Unused
 void runCardEngineCheck(void) {
 	const int interrupts = enterCriticalSection();
 	u16 spi = REG_AUXSPICNT;
-	if ((romFile->fatTableSettings & fatVirtual) && (saveMutex || (spi & CARD_SPI_BUSY)
+	if ((romFile->fatTableSettings & fatVirtual) && (np3dFileReadSynchronous() || saveMutex || (spi & CARD_SPI_BUSY)
 		|| (spi & (CARD_SPI_ENABLE | CARD_SPI_HOLD)) == (CARD_SPI_ENABLE | CARD_SPI_HOLD))) {
 		leaveCriticalSection(interrupts);
 		return;
@@ -1727,7 +1731,7 @@ void runCardEngineCheck(void) {
 
 void runCardEngineCheckHalt(void) {
 	u16 spi = REG_AUXSPICNT;
-	if ((romFile->fatTableSettings & fatVirtual) && (saveMutex || (spi & CARD_SPI_BUSY)
+	if ((romFile->fatTableSettings & fatVirtual) && (np3dFileReadSynchronous() || saveMutex || (spi & CARD_SPI_BUSY)
 		|| (spi & (CARD_SPI_ENABLE | CARD_SPI_HOLD)) == (CARD_SPI_ENABLE | CARD_SPI_HOLD))) return;
 	if ((romFile->fatTableSettings & fatVirtual) && sharedAddr[3] >= (vu32)0x025FFB08
 		&& sharedAddr[3] <= (vu32)0x025FFB0A) {

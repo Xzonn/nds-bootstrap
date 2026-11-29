@@ -15,6 +15,9 @@
 #include <nds/memory.h>
 #include <nds/ipc.h>
 #include <nds/bios.h>
+#ifdef NP3D_ASYNC_IO
+#include "card.h"
+#endif
 #if defined(B4DS) && defined(ARM9)
 extern vu32* volatile sharedAddr;
 #endif
@@ -29,6 +32,20 @@ static u32 descriptorCluster;
 #ifndef B4DS
 static Np3dRead request;
 static aFile* requestFile;
+#endif
+#ifdef NP3D_ASYNC_IO
+static Np3dLookup lookup;
+static struct {
+    aFile* file;
+    u8* output;
+    u32 offset, length, take, skip;
+    u8 active;
+    bool map, mapReady;
+} transfer;
+static bool synchronousRead;
+static u32 fileIOLock;
+static bool resumeTransfer(bool start);
+static bool readMapAsync(void* context, u32 kind, u32 offset, void* output, u32 length);
 #endif
 #if NP3D_LAUNCH_TRACE && defined(BUILDFATTABLE)
 extern u32 np3dTraceCluster;
@@ -135,6 +152,7 @@ static void readCardBlock(Np3dFatState* state, u32 offset)
 #endif
 }
 
+#ifndef NP3D_ASYNC_IO
 static bool readSource(void* context, u32 kind, u32 offset, void* output, u32 length)
 {
 #if defined(B4DS) && defined(ARM9)
@@ -201,6 +219,7 @@ static bool readSource(void* context, u32 kind, u32 offset, void* output, u32 le
 #endif
     return true;
 }
+#endif
 
 static void initialize(aFile* file)
 {
@@ -242,7 +261,16 @@ static void initialize(aFile* file)
     state = (Np3dFatState*)file->fatTableCache;
     if (!state || state->rom.launch.magic != NP3D_LAUNCH_MAGIC || state->rom.launch.version != NP3D_LAUNCH_VERSION)
         readFailure("ERROR runtime virtual ROM state", (u32)state, file->firstCluster, file->fatTableCacheSize);
+#ifdef NP3D_ASYNC_IO
+    aFile* files[] = {&state->mapFile, &state->patchFile, &state->prefixFile};
+    for (u32 i = 0; i < 3; ++i) {
+        if (files[i]->fatTableSettings & fatCached)
+            files[i]->fatTableCache = (u32*)((u32)state + (u32)files[i]->fatTableCache);
+    }
+    state->rom.read = readMapAsync;
+#else
     state->rom.read = readSource;
+#endif
 #if defined(B4DS) && defined(ARM9)
     state->rom.context = state;
 #else
@@ -262,6 +290,17 @@ static void initialize(aFile* file)
 
 u32 np3dFileRead(char* output, aFile* file, u32 offset, u32 length)
 {
+#ifdef NP3D_ASYNC_IO
+    int interrupts = enterCriticalSection();
+    if (np3dFileReadPending())
+        readFailure("ERROR overlapping virtual ROM read", offset, length, request.offset);
+    synchronousRead = true;
+    leaveCriticalSection(interrupts);
+    bool complete = np3dFileReadNonBlocking(output, file, offset, length);
+    while (!complete) complete = np3dResumeFileRead();
+    synchronousRead = false;
+    return length;
+#else
     int interrupts = enterCriticalSection();
 #if NP3D_LAUNCH_TRACE && defined(BUILDFATTABLE)
     readCount++;
@@ -277,9 +316,126 @@ u32 np3dFileRead(char* output, aFile* file, u32 offset, u32 length)
 #endif
     leaveCriticalSection(interrupts);
     return length;
+#endif
 }
 
 #ifndef B4DS
+#ifdef NP3D_ASYNC_IO
+static void advanceRequest(u32 length)
+{
+    request.offset += length;
+    request.output += length;
+    request.length -= length;
+    lookup.active = false;
+}
+
+static bool readMapAsync(void* context, u32 kind, u32 offset, void* output, u32 length)
+{
+    (void)context;
+    if (kind != NP3D_MAP_SOURCE)
+        readFailure("ERROR invalid asynchronous map source", kind, offset, length);
+    if (transfer.mapReady) {
+        transfer.mapReady = false;
+        return true;
+    }
+    transfer.file = &state->mapFile;
+    transfer.output = output;
+    transfer.offset = offset;
+    transfer.length = length;
+    transfer.map = true;
+    return false;
+}
+
+static bool resumeTransfer(bool start)
+{
+    if (transfer.active == 1) {
+        if (!CARD_CheckCommand(0x33C12)) return false;
+        if (getMMCDevice(0)->error & 4)
+            readFailure("ERROR asynchronous SD transfer", transfer.offset, transfer.take, getMMCDevice(0)->error);
+        if (transfer.skip != UINT32_MAX)
+            tonccpy(transfer.output, (u8*)state->sectorBuffer + transfer.skip, transfer.take);
+    }
+    if (transfer.active) {
+        transfer.active = 0;
+        transfer.offset += transfer.take;
+        transfer.output += transfer.take;
+        transfer.length -= transfer.take;
+        if (!transfer.map) advanceRequest(transfer.take);
+        if (!transfer.length) {
+            transfer.mapReady = transfer.map;
+            transfer.map = false;
+            return true;
+        }
+    }
+    if (!transfer.length) return true;
+    if (!start) return false;
+    if (transfer.file) {
+        if (sdmmc_read16(REG_SDSTATUS1) & TMIO_STAT1_CMD_BUSY) return false;
+        transfer.skip = transfer.offset & 511;
+        transfer.take = transfer.length;
+        if (transfer.take > 0x8000) transfer.take = 0x8000;
+        void* output = transfer.output;
+        u32 sectors;
+        if (transfer.skip || ((u32)output & 3) || transfer.take < 512) {
+            if (transfer.take > 512 - transfer.skip) transfer.take = 512 - transfer.skip;
+            output = state->sectorBuffer;
+            sectors = 1;
+        } else {
+            sectors = transfer.take / 512;
+            transfer.skip = UINT32_MAX;
+        }
+        u32 sector = fileReadSectors(transfer.file, transfer.offset, &sectors);
+        if (!sector) readFailure("ERROR missing runtime FAT cache", transfer.offset, sectors, transfer.file->firstCluster);
+        if (transfer.skip == UINT32_MAX) transfer.take = sectors * 512;
+        if (CARD_ReadSectorsNonBlocking(sector, sectors, output) != 0x33C12)
+            readFailure("ERROR cannot start asynchronous SD read", sector, sectors, (u32)output);
+        transfer.active = 1;
+    } else {
+        u16 spi = REG_AUXSPICNT;
+        if ((REG_ROMCTRL & CARD_BUSY) || (spi & CARD_SPI_BUSY)
+            || (spi & (CARD_SPI_ENABLE | CARD_SPI_HOLD)) == (CARD_SPI_ENABLE | CARD_SPI_HOLD)) return false;
+        transfer.take = 512 - (transfer.offset & 511);
+        if (transfer.take > transfer.length) transfer.take = transfer.length;
+        u32 cardOffset = transfer.offset & ~511u;
+        if (state->cardOffset != cardOffset) {
+            readCardBlock(state, cardOffset);
+            state->cardOffset = cardOffset;
+        }
+        tonccpy(transfer.output, (u8*)state->cardBuffer + (transfer.offset & 511), transfer.take);
+        advanceRequest(transfer.take);
+        transfer.length -= transfer.take;
+        transfer.offset += transfer.take;
+        transfer.output += transfer.take;
+        return !transfer.length;
+    }
+    return false;
+}
+
+bool np3dFileReadSynchronous(void)
+{
+    return synchronousRead || fileIOLock;
+}
+
+void np3dPauseFileIO(void)
+{
+    int interrupts = enterCriticalSection();
+    ++fileIOLock;
+    leaveCriticalSection(interrupts);
+    while (transfer.active) {
+        interrupts = enterCriticalSection();
+        resumeTransfer(false);
+        leaveCriticalSection(interrupts);
+    }
+}
+
+void np3dResumeFileIO(void)
+{
+    int interrupts = enterCriticalSection();
+    --fileIOLock;
+    leaveCriticalSection(interrupts);
+}
+#endif
+
 bool np3dFileReadPending(void)
 {
     return request.length != 0;
@@ -287,6 +443,75 @@ bool np3dFileReadPending(void)
 
 bool np3dResumeFileRead(void)
 {
+#ifdef NP3D_ASYNC_IO
+    int interrupts = enterCriticalSection();
+    if (fileIOLock) {
+        leaveCriticalSection(interrupts);
+        return false;
+    }
+    if (!request.length) {
+        leaveCriticalSection(interrupts);
+        return true;
+    }
+    if (transfer.length && !resumeTransfer(true)) {
+        leaveCriticalSection(interrupts);
+        return false;
+    }
+    if (!request.length) {
+        leaveCriticalSection(interrupts);
+        return true;
+    }
+    Np3dExtent item;
+    if (requestFile->fatTableSettings & fatVirtual) {
+        if (!np3dRomFind(&state->rom, request.offset, &lookup, &item)) {
+            if (!transfer.map) readFailure("ERROR virtual map lookup", request.offset, request.length, lookup.first);
+            resumeTransfer(true);
+            leaveCriticalSection(interrupts);
+            return false;
+        }
+    } else {
+        item.start = request.offset;
+        item.source = request.offset;
+        item.length = request.length;
+        item.kind = 1;
+    }
+    u32 take = item.length - (request.offset - item.start);
+    if (take > request.length) take = request.length;
+    u32 offset = item.source + request.offset - item.start;
+    if (item.kind == 2) {
+        if (item.source > 255) readFailure("ERROR virtual fill value", item.source, request.offset, take);
+        if (take > 0x1000) take = 0x1000;
+        toncset(request.output, item.source, take);
+        advanceRequest(take);
+    } else {
+        u32 available = item.kind == 0 ? state->rom.launch.cardSize : state->rom.launch.dataSize;
+        if ((requestFile->fatTableSettings & fatVirtual)
+            && (item.kind > 1 || offset > available || take > available - offset))
+            readFailure("ERROR virtual source range", item.kind, offset, take);
+        aFile* file = NULL;
+        if (!(requestFile->fatTableSettings & fatVirtual)) file = requestFile;
+        else if (item.kind == 1) file = &state->patchFile;
+        else if (offset < 0x8000 || (state->rom.launch.prefixCluster & NP3D_SOURCE_FILE)) {
+            file = &state->prefixFile;
+            if (!(state->rom.launch.prefixCluster & NP3D_SOURCE_FILE) && take > 0x8000 - offset) take = 0x8000 - offset;
+        } else if (state->rom.launch.twlSize && offset >= state->rom.launch.twlStart
+            && offset - state->rom.launch.twlStart < state->rom.launch.twlSize) {
+            file = &state->prefixFile;
+            u32 left = state->rom.launch.twlSize - (offset - state->rom.launch.twlStart);
+            if (take > left) take = left;
+            offset = 0x8000 + offset - state->rom.launch.twlStart;
+        } else if (state->rom.launch.twlSize && offset < state->rom.launch.twlStart
+            && take > state->rom.launch.twlStart - offset) take = state->rom.launch.twlStart - offset;
+        transfer.file = file;
+        transfer.offset = offset;
+        transfer.output = request.output;
+        transfer.length = take;
+        resumeTransfer(true);
+    }
+    bool complete = !request.length;
+    leaveCriticalSection(interrupts);
+    return complete;
+#else
     int interrupts = enterCriticalSection();
     u16 spi = REG_AUXSPICNT;
     if (request.length && ((spi & CARD_SPI_BUSY)
@@ -312,11 +537,23 @@ bool np3dResumeFileRead(void)
     bool complete = !request.length;
     leaveCriticalSection(interrupts);
     return complete;
+#endif
 }
 
 bool np3dFileReadNonBlocking(char* output, aFile* file, u32 offset, u32 length)
 {
     int interrupts = enterCriticalSection();
+#ifdef NP3D_ASYNC_IO
+    if (request.length) readFailure("ERROR overlapping asynchronous read", offset, length, request.offset);
+    if (file->fatTableSettings & fatVirtual) initialize(file);
+    if (!state) readFailure("ERROR virtual reader is not initialized", offset, length, file->firstCluster);
+    if ((file->fatTableSettings & fatVirtual)
+        && (offset > state->rom.launch.romSize || length > state->rom.launch.romSize - offset))
+        readFailure("ERROR virtual ROM read range", offset, length, state->rom.launch.romSize);
+    lookup.active = false;
+    transfer.length = transfer.active = 0;
+    transfer.map = transfer.mapReady = false;
+#endif
     requestFile = file;
     request.offset = offset;
     request.length = length;
@@ -339,9 +576,35 @@ bool np3dOriginalCardCode(aFile* file, u32* code)
 #endif
 
 #ifdef BUILDFATTABLE
+void np3dBuildFatTables(void)
+{
+#ifndef B4DS
+    aFile* files[] = {&bootState.mapFile, &bootState.patchFile, &bootState.prefixFile};
+    for (u32 i = 0; i < 3; ++i) {
+        if (!files[i]->firstCluster) continue;
+        buildFatTableCacheCompressed(files[i]);
+        if (!(files[i]->fatTableSettings & fatCached))
+            readFailure("ERROR insufficient file cache memory", i, files[i]->firstCluster, files[i]->fatTableCacheSize);
+    }
+#endif
+}
+
 void np3dStoreRuntime(void* output)
 {
     tonccpy(output, &bootState, sizeof(bootState));
+#ifndef B4DS
+    Np3dFatState* stored = output;
+    aFile* files[] = {&stored->mapFile, &stored->patchFile, &stored->prefixFile};
+    aFile* sources[] = {&bootState.mapFile, &bootState.patchFile, &bootState.prefixFile};
+    for (u32 i = 0; i < 3; ++i) {
+        if (!(files[i]->fatTableSettings & fatCached)) continue;
+        // The loader relocates the runtime state together with its FAT caches.
+        files[i]->fatTableCache = (u32*)((u32)files[i]->fatTableCache - (u32)output);
+        sources[i]->fatTableSettings &= ~(fatCached | fatCompressed);
+        sources[i]->fatTableCache = NULL;
+        sources[i]->fatTableCacheSize = 0;
+    }
+#endif
 }
 #endif
 #endif
