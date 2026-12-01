@@ -5,6 +5,7 @@ static const char twlClockExcludeList[][4] = {
 	"YCQ", // Cooking Mama 2: Dinner with Friends
 	"CRL", // Coraline
 	"YGD", // Diary Girl
+	"YFE", // Fire Emblem: Shadow Dragon
 	"YGX", // Grand Theft Auto: Chinatown Wars
 	"C6C", // Infinite Space
 	"YJB", // LEGO Batman: The Videogame
